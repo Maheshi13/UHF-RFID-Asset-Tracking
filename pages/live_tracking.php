@@ -3,7 +3,6 @@
 
 require_once __DIR__ . '/../firestore.php';
 
-$successMessage = "";
 $errorMessage = "";
 
 $availableCards = [];
@@ -15,14 +14,13 @@ $totalDetections = 0;
 
 $timezone = new DateTimeZone('Asia/Colombo');
 
-// Get today's date using Sri Lanka timezone
 $today = new DateTime('today', $timezone);
 $tomorrow = (clone $today)->modify('+1 day');
 
 try {
 
     // ---------------------------------------
-    // 1. Get antennas from Firestore
+    // 1. Get active antennas from Firestore
     // ---------------------------------------
 
     $antennaDocuments = $firestore->collection('antennas')->documents();
@@ -34,16 +32,13 @@ try {
         }
 
         $antennaData = $document->data();
-
         $antennaData['id'] = $document->id();
 
-        // Only include active antennas
         if (($antennaData['status'] ?? '') === 'Active') {
             $antennas[$document->id()] = $antennaData;
         }
     }
 
-    // Sort antennas by name
     uasort($antennas, function ($a, $b) {
         return strnatcasecmp(
             $a['antenna_name'] ?? '',
@@ -63,16 +58,13 @@ try {
     foreach ($assetDocuments as $document) {
 
         if ($document->exists()) {
-
-            $asset = $document->data();
-
-            $assets[$document->id()] = $asset;
+            $assets[$document->id()] = $document->data();
         }
     }
 
 
     // ---------------------------------------
-    // 3. Get RFID cards
+    // 3. Get RFID cards from Firestore
     // ---------------------------------------
 
     $cardDocuments = $firestore->collection('rfid_cards')->documents();
@@ -86,12 +78,10 @@ try {
         }
 
         $card = $document->data();
-
         $cardId = $document->id();
 
         $assetId = $card['asset_id'] ?? null;
 
-        // Only include active RFID cards assigned to active assets
         if (
             ($card['status'] ?? 'Active') === 'Active' &&
             !empty($assetId) &&
@@ -111,7 +101,7 @@ try {
     }
 
 
-    // Sort available RFID cards by UID
+    // Sort RFID cards by UID
     uasort($availableCards, function ($a, $b) {
         return strnatcasecmp(
             $a['tag_uid'] ?? '',
@@ -121,46 +111,95 @@ try {
 
 
     // ---------------------------------------
-    // 4. Record manual test detection
+    // 4. Automatic RFID simulation request
     // ---------------------------------------
 
-    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (
+        $_SERVER['REQUEST_METHOD'] === 'POST' &&
+        ($_POST['action'] ?? '') === 'simulation_detection'
+    ) {
 
-        $rfidCardId = $_POST['rfid_card_id'] ?? '';
-        $antennaId = $_POST['antenna_id'] ?? '';
+        header('Content-Type: application/json');
 
-        $selectedAntenna = $antennas[$antennaId] ?? null;
+        try {
 
-        if (
-            $rfidCardId === '' ||
-            $antennaId === ''
-        ) {
+            $rfidCardId = $_POST['rfid_card_id'] ?? '';
+            $antennaId = $_POST['antenna_id'] ?? '';
+            $simulationId = $_POST['simulation_id'] ?? '';
+            $movementDirection = $_POST['movement_direction'] ?? '';
+            $sequence = (int) ($_POST['sequence'] ?? 0);
 
-            $errorMessage = "Please select a valid RFID card and antenna.";
+            $validDirections = [
+                'Antenna 1 -> Antenna 2',
+                'Antenna 2 -> Antenna 1'
+            ];
 
-        } elseif (!isset($availableCards[$rfidCardId])) {
+            // Validate RFID card
+            if (!isset($availableCards[$rfidCardId])) {
 
-            $errorMessage = "This RFID card is not active or assigned to an active asset.";
+                throw new Exception(
+                    "The selected RFID card is not active or assigned to an active asset."
+                );
+            }
 
-        } elseif ($selectedAntenna === null) {
+            // Validate antennas
+            if (
+                !isset($antennas['antenna_1']) ||
+                !isset($antennas['antenna_2'])
+            ) {
 
-            $errorMessage = "The selected antenna is not available or active.";
+                throw new Exception(
+                    "Both Antenna 1 and Antenna 2 must be active in Firestore."
+                );
+            }
 
-        } else {
+            // Validate simulation information
+            if (
+                $simulationId === '' ||
+                !in_array($movementDirection, $validDirections, true) ||
+                !in_array($sequence, [1, 2], true)
+            ) {
+
+                throw new Exception("Invalid simulation information.");
+            }
+
+            // Determine expected antenna
+            if ($movementDirection === 'Antenna 1 -> Antenna 2') {
+
+                $expectedAntennaId = ($sequence === 1)
+                    ? 'antenna_1'
+                    : 'antenna_2';
+
+            } else {
+
+                $expectedAntennaId = ($sequence === 1)
+                    ? 'antenna_2'
+                    : 'antenna_1';
+            }
+
+            if ($antennaId !== $expectedAntennaId) {
+
+                throw new Exception(
+                    "The antenna sequence does not match the movement direction."
+                );
+            }
+
+            $selectedAntenna = $antennas[$antennaId];
 
             $antennaName = $selectedAntenna['antenna_name'] ?? 'Unknown';
 
-            // Save detection to Firestore
-            $newLog = $firestore->collection('tracking_logs')->newDocument();
+
+            // Save simulated detection to Firestore
+            $newLog = $firestore
+                ->collection('tracking_logs')
+                ->newDocument();
 
             $newLog->set([
 
                 'rfid_card_id' => $rfidCardId,
 
-                // Keep existing field for compatibility
                 'antenna' => $antennaName,
 
-                // Antenna information
                 'antenna_id' => $antennaId,
 
                 'antenna_name' => $antennaName,
@@ -174,11 +213,35 @@ try {
                 'distance_from_other_antenna' =>
                     $selectedAntenna['distance_from_other_antenna'] ?? '',
 
-                'detected_at' => new DateTime()
+                'detected_at' => new DateTime('now', $timezone),
+
+                'detection_type' => 'Simulation',
+
+                'simulation_id' => $simulationId,
+
+                'movement_direction' => $movementDirection,
+
+                'detection_sequence' => $sequence
 
             ]);
 
-            $successMessage = "Test detection recorded successfully!";
+            echo json_encode([
+                'success' => true,
+                'message' => $antennaName . ' detection recorded successfully.'
+            ]);
+
+            exit;
+
+        } catch (Throwable $e) {
+
+            http_response_code(400);
+
+            echo json_encode([
+                'success' => false,
+                'message' => $e->getMessage()
+            ]);
+
+            exit;
         }
     }
 
@@ -241,7 +304,6 @@ try {
 
         if ($detectedDate !== null) {
 
-            // Count today's detections
             if (
                 $detectedDate >= $today &&
                 $detectedDate < $tomorrow
@@ -270,10 +332,15 @@ try {
 
         $log['location'] = $asset['location'] ?? 'Not available';
 
-        // Use saved antenna name, with fallback for older records
         $log['antenna'] = $log['antenna_name']
             ?? $log['antenna']
             ?? 'Unknown';
+
+        $log['detection_type'] = $log['detection_type']
+            ?? 'Manual Test';
+
+        $log['movement_direction'] = $log['movement_direction']
+            ?? 'Not available';
 
         $trackingLogs[] = $log;
     }
@@ -289,7 +356,6 @@ try {
 
     $totalDetections = count($trackingLogs);
 
-    // Display only the latest 100 records
     $trackingLogs = array_slice($trackingLogs, 0, 100);
 
 
@@ -306,7 +372,11 @@ include __DIR__ . '/../includes/sidebar.php';
 
 
 <style>
-/* Live Tracking summary cards */
+
+/* ---------------------------------------
+   STATISTICS
+--------------------------------------- */
+
 .live-tracking-stat-card {
     height: 100%;
     min-height: 126px;
@@ -320,21 +390,23 @@ include __DIR__ . '/../includes/sidebar.php';
     justify-content: space-between;
     gap: 16px;
 }
+
 .live-tracking-stat-card .stat-label {
     margin: 0 0 8px;
     color: #667085;
     font-size: 14px;
     font-weight: 500;
 }
+
 .live-tracking-stat-card .stat-number {
     margin: 0;
     color: #172b4d;
-    font-size: 34px;
+    font-size: 32px;
     line-height: 1.15;
     font-weight: 750;
-    letter-spacing: -0.5px;
     font-variant-numeric: tabular-nums;
 }
+
 .live-tracking-stat-card .stat-icon {
     width: 52px;
     height: 52px;
@@ -345,34 +417,196 @@ include __DIR__ . '/../includes/sidebar.php';
     border-radius: 12px;
     font-size: 23px;
 }
-@media (max-width: 576px) {
+
+
+/* ---------------------------------------
+   SIMULATION PANEL
+--------------------------------------- */
+
+.simulation-panel {
+    background: #ffffff;
+    border: 1px solid #e7ebf0;
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+.simulation-intro {
+    background: #f4f8fd;
+    border: 1px solid #dce9f7;
+    border-radius: 9px;
+    padding: 15px 17px;
+    color: #475467;
+    font-size: 13px;
+    line-height: 1.6;
+}
+
+.simulation-antenna-card {
+    height: 100%;
+    padding: 20px;
+    background: #ffffff;
+    border: 1px solid #e5eaf0;
+    border-radius: 11px;
+    transition: border-color 0.2s ease;
+}
+
+.simulation-antenna-card:hover {
+    border-color: #b8cce5;
+}
+
+.simulation-antenna-icon {
+    width: 46px;
+    height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    font-size: 21px;
+}
+
+.simulation-connection {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    height: 100%;
+    color: #667085;
+}
+
+.simulation-connection-line {
+    height: 2px;
+    flex: 1;
+    max-width: 65px;
+    background: #cbd5e1;
+}
+
+.simulation-distance {
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: #475467;
+}
+
+.simulation-status {
+    display: none;
+    padding: 16px 18px;
+    border-radius: 9px;
+    margin-top: 22px;
+    font-size: 14px;
+    line-height: 1.6;
+}
+
+.simulation-status.active {
+    display: block;
+    background: #eef6ff;
+    color: #17518a;
+    border: 1px solid #cfe3fa;
+}
+
+.simulation-status.completed {
+    display: block;
+    background: #eaf8ef;
+    color: #176b35;
+    border: 1px solid #c8ead2;
+}
+
+.simulation-status.failed {
+    display: block;
+    background: #fff0f0;
+    color: #a12626;
+    border: 1px solid #f2cccc;
+}
+
+.simulation-status .status-heading {
+    font-weight: 700;
+    margin-bottom: 3px;
+}
+
+.simulation-action {
+    min-height: 44px;
+    height: 44px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.simulation-action:disabled {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
+
+/* ---------------------------------------
+   DROPDOWN AND BUTTON ALIGNMENT
+--------------------------------------- */
+
+.simulation-card-input {
+    width: 100%;
+}
+
+.simulation-card-input .input-group-text,
+.simulation-card-input .form-select {
+    min-height: 44px;
+    height: 44px;
+}
+
+.simulation-controls-row {
+    align-items: flex-start !important;
+}
+
+.simulation-controls-row .simulation-action {
+    margin-top: 0;
+}
+
+
+/* ---------------------------------------
+   RESPONSIVE
+--------------------------------------- */
+
+@media (max-width: 767px) {
+
     .live-tracking-stat-card {
         min-height: 108px;
         padding: 18px;
     }
+
     .live-tracking-stat-card .stat-number {
-        font-size: 30px;
+        font-size: 29px;
     }
+
+    .simulation-connection {
+        min-height: 55px;
+    }
+
+    .simulation-connection-line {
+        max-width: 45px;
+    }
+
 }
+
 </style>
+
 
 <div class="main-content">
 
+
     <!-- Page Heading -->
+
     <div class="page-heading mb-4">
 
         <div>
+
             <h2>Live RFID Tracking</h2>
 
             <p class="text-muted mb-0">
                 Monitor RFID detection activities and tracking records.
             </p>
+
         </div>
 
     </div>
 
 
     <!-- Statistics -->
+
     <div class="row g-3 mb-4">
 
         <div class="col-md-4">
@@ -381,12 +615,17 @@ include __DIR__ . '/../includes/sidebar.php';
 
                 <div class="w-100 d-flex justify-content-between align-items-center">
 
-                    <div class="stat-card-content d-flex flex-column align-items-start">
-    <p class="text-muted mb-2">Today's Detections</p>
-    <h3 class="mb-0 fw-bold" style="font-size: 30px; color: #172b4d;">
-        <?= $todayCount ?>
-    </h3>
-</div>
+                    <div>
+
+                        <p class="stat-label">
+                            Today's Detections
+                        </p>
+
+                        <h3 class="stat-number">
+                            <?= $todayCount ?>
+                        </h3>
+
+                    </div>
 
                     <div class="stat-icon icon-blue">
                         <i class="bi bi-activity"></i>
@@ -405,12 +644,17 @@ include __DIR__ . '/../includes/sidebar.php';
 
                 <div class="w-100 d-flex justify-content-between align-items-center">
 
-                    <div class="stat-card-content d-flex flex-column align-items-start">
-    <p class="text-muted mb-2">Active RFID Cards</p>
-    <h3 class="mb-0 fw-bold" style="font-size: 30px; color: #172b4d;">
-        <?= count($availableCards) ?>
-    </h3>
-</div>
+                    <div>
+
+                        <p class="stat-label">
+                            Active RFID Cards
+                        </p>
+
+                        <h3 class="stat-number">
+                            <?= count($availableCards) ?>
+                        </h3>
+
+                    </div>
 
                     <div class="stat-icon icon-green">
                         <i class="bi bi-upc-scan"></i>
@@ -429,12 +673,17 @@ include __DIR__ . '/../includes/sidebar.php';
 
                 <div class="w-100 d-flex justify-content-between align-items-center">
 
-                   <div class="stat-card-content d-flex flex-column align-items-start">
-    <p class="text-muted mb-2">Total Detection Records</p>
-    <h3 class="mb-0 fw-bold" style="font-size: 30px; color: #172b4d;">
-        <?= $totalDetections ?>
-    </h3>
-</div>
+                    <div>
+
+                        <p class="stat-label">
+                            Total Detection Records
+                        </p>
+
+                        <h3 class="stat-number">
+                            <?= $totalDetections ?>
+                        </h3>
+
+                    </div>
 
                     <div class="stat-icon icon-gray">
                         <i class="bi bi-clock-history"></i>
@@ -449,46 +698,42 @@ include __DIR__ . '/../includes/sidebar.php';
     </div>
 
 
-    <!-- Success Message -->
-    <?php if ($successMessage): ?>
-
-        <div class="alert alert-success">
-            <i class="bi bi-check-circle me-2"></i>
-            <?= htmlspecialchars($successMessage) ?>
-        </div>
-
-    <?php endif; ?>
-
-
     <!-- Error Message -->
+
     <?php if ($errorMessage): ?>
 
         <div class="alert alert-danger">
+
             <i class="bi bi-exclamation-triangle me-2"></i>
+
             <?= htmlspecialchars($errorMessage) ?>
+
         </div>
 
     <?php endif; ?>
 
 
-    <!-- Manual Test Detection -->
+    <!-- RFID Movement Simulation -->
+
     <div class="content-panel mb-4">
 
         <div class="panel-heading">
 
             <div>
+
                 <h5 class="mb-1">
                     <i class="bi bi-broadcast me-2"></i>
-                    Test Detection
+                    RFID Movement Simulation
                 </h5>
 
                 <small class="text-muted">
-                    Manually create a test RFID detection record.
+                    Simulate asset movement between Antenna 1 and Antenna 2.
                 </small>
+
             </div>
 
-            <span class="badge bg-warning text-dark">
-                Manual Test
+            <span class="badge bg-info text-dark">
+                Simulation
             </span>
 
         </div>
@@ -496,38 +741,61 @@ include __DIR__ . '/../includes/sidebar.php';
 
         <div class="p-4">
 
-            <div class="alert alert-info mb-4">
 
-                <i class="bi bi-info-circle me-2"></i>
+            <!-- Information -->
 
-                This form creates temporary test detection records.
-                These are not actual RFID reader detections.
+            <div class="simulation-intro mb-4">
+
+                <i class="bi bi-info-circle text-primary me-2"></i>
+
+                This feature simulates RFID detections in software.
+                When started, the selected RFID card will be detected by
+                the two antennas in sequence. Both detection records will
+                be saved to Firebase Firestore.
+
+                <div class="mt-1">
+                    <strong>Note:</strong>
+                    This is a software simulation, not an actual physical
+                    RFID reader detection.
+                </div>
 
             </div>
 
 
-            <?php if (count($availableCards) > 0 && count($antennas) > 0): ?>
+            <?php if (
+                count($availableCards) > 0 &&
+                isset($antennas['antenna_1']) &&
+                isset($antennas['antenna_2'])
+            ): ?>
 
-                <form method="POST">
 
-                    <div class="row g-4">
+                <!-- RFID Card Selection -->
 
-                        <!-- RFID Card -->
-                        <div class="col-md-6">
+                <div class="mb-4">
 
-                            <label class="form-label fw-semibold">
-                                Select RFID Card
-                                <span class="text-danger">*</span>
-                            </label>
+                    <label
+                        for="simulationCard"
+                        class="form-label fw-semibold"
+                    >
 
-                            <div class="input-group">
+                        Select RFID Card
+                        <span class="text-danger">*</span>
+
+                    </label>
+
+
+                    <div class="row g-3 simulation-controls-row">
+
+                        <div class="col-12 col-lg-7 col-md-7">
+
+                            <div class="input-group simulation-card-input">
 
                                 <span class="input-group-text">
                                     <i class="bi bi-upc-scan"></i>
                                 </span>
 
                                 <select
-                                    name="rfid_card_id"
+                                    id="simulationCard"
                                     class="form-select"
                                     required
                                 >
@@ -554,86 +822,223 @@ include __DIR__ . '/../includes/sidebar.php';
 
                             </div>
 
-                            <small class="text-muted">
+                            <small class="text-muted d-block mt-2">
                                 Only active RFID cards assigned to active assets are shown.
                             </small>
 
                         </div>
 
 
-                        <!-- Antenna -->
-                        <div class="col-md-6">
+                        <div class="col-12 col-lg-3 col-md-3">
 
-                            <label class="form-label fw-semibold">
-                                Select Antenna
-                                <span class="text-danger">*</span>
-                            </label>
-
-                            <div class="input-group">
-
-                                <span class="input-group-text">
-                                    <i class="bi bi-broadcast-pin"></i>
-                                </span>
-
-                                <select
-                                    name="antenna_id"
-                                    id="antennaSelect"
-                                    class="form-select"
-                                    required
-                                >
-
-                                    <option value="">
-                                        -- Select Antenna --
-                                    </option>
-
-                                    <?php foreach ($antennas as $antenna): ?>
-
-                                        <option
-                                            value="<?= htmlspecialchars($antenna['id']) ?>"
-                                            data-location="<?= htmlspecialchars($antenna['location'] ?? '', ENT_QUOTES) ?>"
-                                            data-direction="<?= htmlspecialchars($antenna['direction'] ?? '', ENT_QUOTES) ?>"
-                                            data-distance="<?= htmlspecialchars($antenna['distance_from_other_antenna'] ?? '', ENT_QUOTES) ?>"
-                                        >
-
-                                            <?= htmlspecialchars(
-                                                $antenna['antenna_name'] ?? 'Unnamed Antenna'
-                                            ) ?>
-
-                                        </option>
-
-                                    <?php endforeach; ?>
-
-                                </select>
-
-                            </div>
-
-                            <small class="text-muted">
-                                Select an antenna registered in Firebase Firestore.
-                            </small>
-
-
-                            <!-- Selected Antenna Information -->
-                            <div
-                                id="antennaInfo"
-                                class="alert alert-light border mt-3 mb-0"
-                                style="display:none;"
+                            <button
+                                type="button"
+                                id="startSimulation"
+                                class="btn btn-primary simulation-action w-100"
                             >
 
-                                <div class="small">
+                                <i class="bi bi-play-circle me-2"></i>
+                                Start Simulation
 
-                                    <div class="mb-1">
-                                        <strong>Location:</strong>
-                                        <span id="antennaLocation"></span>
-                                    </div>
+                            </button>
 
-                                    <div class="mb-1">
-                                        <strong>Direction:</strong>
-                                        <span id="antennaDirection"></span>
+                        </div>
+
+                    </div>
+
+                </div>
+
+
+                <!-- Antenna Movement Layout -->
+
+                <div class="mt-4">
+
+                    <div class="d-flex align-items-center justify-content-between mb-3">
+
+                        <h6 class="fw-semibold mb-0">
+                            Antenna Tracking Path
+                        </h6>
+
+                        <span class="badge bg-light text-dark border">
+                            2 Active Antennas
+                        </span>
+
+                    </div>
+
+
+                    <div class="row g-3 align-items-stretch">
+
+                        <!-- Antenna 1 -->
+
+                        <div class="col-md-5">
+
+                            <div class="simulation-antenna-card">
+
+                                <div class="d-flex align-items-center gap-3">
+
+                                    <div class="simulation-antenna-icon bg-primary bg-opacity-10 text-primary">
+
+                                        <i class="bi bi-broadcast-pin"></i>
+
                                     </div>
 
                                     <div>
-                                        <strong>Distance from other antenna:</strong>
-                                        <span id="antennaDistance"></span>
+
+                                        <div class="text-muted small">
+                                            First / Second Detection
+                                        </div>
+
+                                        <h6 class="fw-bold mb-0">
+                                            <?= htmlspecialchars(
+                                                $antennas['antenna_1']['antenna_name'] ?? 'Antenna 1'
+                                            ) ?>
+                                        </h6>
+
+                                    </div>
+
+                                </div>
+
+
+                                <div class="mt-3 small">
+
+                                    <div class="mb-2">
+
+                                        <span class="text-muted">
+                                            Location:
+                                        </span>
+
+                                        <span class="fw-medium">
+                                            <?= htmlspecialchars(
+                                                $antennas['antenna_1']['location'] ?? 'Not specified'
+                                            ) ?>
+                                        </span>
+
+                                    </div>
+
+                                    <div>
+
+                                        <span class="text-muted">
+                                            Direction:
+                                        </span>
+
+                                        <span class="fw-medium">
+                                            <?= htmlspecialchars(
+                                                $antennas['antenna_1']['direction'] ?? 'Not specified'
+                                            ) ?>
+                                        </span>
+
+                                    </div>
+
+                                </div>
+
+                            </div>
+
+                        </div>
+
+
+                        <!-- Connection -->
+
+                        <div class="col-md-2">
+
+                            <div class="simulation-connection">
+
+                                <div class="simulation-connection-line"></div>
+
+                                <div class="text-center">
+
+                                    <i class="bi bi-arrow-left-right fs-4"></i>
+
+                                    <div class="simulation-distance">
+
+                                        <?php
+
+                                        $antennaDistance =
+                                            $antennas['antenna_1']['distance_from_other_antenna']
+                                            ?? $antennas['antenna_2']['distance_from_other_antenna']
+                                            ?? '';
+
+                                        echo htmlspecialchars(
+                                            $antennaDistance !== ''
+                                                ? preg_replace(
+                                                    '/\s*(meters?|metres?|m)\s*$/i',
+                                                    '',
+                                                    trim((string) $antennaDistance)
+                                                ) . 'm'
+                                                : 'Distance N/A'
+                                        );
+
+                                        ?>
+
+                                    </div>
+
+                                </div>
+
+                                <div class="simulation-connection-line"></div>
+
+                            </div>
+
+                        </div>
+
+
+                        <!-- Antenna 2 -->
+
+                        <div class="col-md-5">
+
+                            <div class="simulation-antenna-card">
+
+                                <div class="d-flex align-items-center gap-3">
+
+                                    <div class="simulation-antenna-icon bg-success bg-opacity-10 text-success">
+
+                                        <i class="bi bi-broadcast-pin"></i>
+
+                                    </div>
+
+                                    <div>
+
+                                        <div class="text-muted small">
+                                            First / Second Detection
+                                        </div>
+
+                                        <h6 class="fw-bold mb-0">
+                                            <?= htmlspecialchars(
+                                                $antennas['antenna_2']['antenna_name'] ?? 'Antenna 2'
+                                            ) ?>
+                                        </h6>
+
+                                    </div>
+
+                                </div>
+
+
+                                <div class="mt-3 small">
+
+                                    <div class="mb-2">
+
+                                        <span class="text-muted">
+                                            Location:
+                                        </span>
+
+                                        <span class="fw-medium">
+                                            <?= htmlspecialchars(
+                                                $antennas['antenna_2']['location'] ?? 'Not specified'
+                                            ) ?>
+                                        </span>
+
+                                    </div>
+
+                                    <div>
+
+                                        <span class="text-muted">
+                                            Direction:
+                                        </span>
+
+                                        <span class="fw-medium">
+                                            <?= htmlspecialchars(
+                                                $antennas['antenna_2']['direction'] ?? 'Not specified'
+                                            ) ?>
+                                        </span>
+
                                     </div>
 
                                 </div>
@@ -644,19 +1049,17 @@ include __DIR__ . '/../includes/sidebar.php';
 
                     </div>
 
+                </div>
 
-                    <div class="mt-4">
 
-                        <button type="submit" class="btn btn-primary">
+                <!-- Simulation Status -->
 
-                            <i class="bi bi-plus-circle me-2"></i>
-                            Record Test Detection
-
-                        </button>
-
-                    </div>
-
-                </form>
+                <div
+                    id="simulationStatus"
+                    class="simulation-status"
+                    role="status"
+                    aria-live="polite"
+                ></div>
 
 
             <?php elseif (count($availableCards) === 0): ?>
@@ -677,8 +1080,8 @@ include __DIR__ . '/../includes/sidebar.php';
 
                     <i class="bi bi-exclamation-circle me-2"></i>
 
-                    No active antennas were found in Firestore.
-                    Please check the antennas collection and ensure both antenna documents have status set to Active.
+                    Both Antenna 1 and Antenna 2 must be active in Firestore
+                    to use the simulation.
 
                 </div>
 
@@ -690,11 +1093,13 @@ include __DIR__ . '/../includes/sidebar.php';
 
 
     <!-- Recent Detection Records -->
+
     <div class="content-panel">
 
         <div class="panel-heading">
 
             <div>
+
                 <h5 class="mb-1">
                     <i class="bi bi-clock-history me-2"></i>
                     Recent Detection Records
@@ -703,6 +1108,7 @@ include __DIR__ . '/../includes/sidebar.php';
                 <small class="text-muted">
                     Latest 100 RFID detection records.
                 </small>
+
             </div>
 
             <span class="badge bg-primary">
@@ -726,6 +1132,8 @@ include __DIR__ . '/../includes/sidebar.php';
                         <th>Asset Name</th>
                         <th>Location</th>
                         <th>Antenna</th>
+                        <th>Detection Type</th>
+                        <th>Movement Direction</th>
                         <th>Detected Date & Time</th>
 
                     </tr>
@@ -747,9 +1155,11 @@ include __DIR__ . '/../includes/sidebar.php';
 
 
                                 <td>
+
                                     <span class="fw-semibold">
                                         <?= htmlspecialchars($log['tag_uid']) ?>
                                     </span>
+
                                 </td>
 
 
@@ -764,8 +1174,11 @@ include __DIR__ . '/../includes/sidebar.php';
 
 
                                 <td>
+
                                     <i class="bi bi-geo-alt text-muted me-1"></i>
+
                                     <?= htmlspecialchars($log['location']) ?>
+
                                 </td>
 
 
@@ -795,8 +1208,39 @@ include __DIR__ . '/../includes/sidebar.php';
 
 
                                 <td>
+
+                                    <?php if (($log['detection_type'] ?? '') === 'Simulation'): ?>
+
+                                        <span class="badge bg-info text-dark">
+                                            Simulation
+                                        </span>
+
+                                    <?php else: ?>
+
+                                        <span class="badge bg-warning text-dark">
+                                            Manual Test
+                                        </span>
+
+                                    <?php endif; ?>
+
+                                </td>
+
+
+                                <td>
+
+                                    <?= htmlspecialchars(
+                                        $log['movement_direction'] ?? 'Not available'
+                                    ) ?>
+
+                                </td>
+
+
+                                <td>
+
                                     <i class="bi bi-calendar3 text-muted me-1"></i>
+
                                     <?= htmlspecialchars($log['detected_at']) ?>
+
                                 </td>
 
                             </tr>
@@ -808,7 +1252,7 @@ include __DIR__ . '/../includes/sidebar.php';
 
                         <tr>
 
-                            <td colspan="7" class="text-center py-5">
+                            <td colspan="9" class="text-center py-5">
 
                                 <i class="bi bi-inbox fs-1 text-muted"></i>
 
@@ -833,43 +1277,226 @@ include __DIR__ . '/../includes/sidebar.php';
 </div>
 
 
-<!-- Antenna Information Display -->
+<!-- Automatic RFID Simulation -->
+
 <script>
+
 document.addEventListener('DOMContentLoaded', function () {
 
-    const antennaSelect = document.getElementById('antennaSelect');
+    const startButton = document.getElementById('startSimulation');
 
-    const antennaInfo = document.getElementById('antennaInfo');
+    const cardSelect = document.getElementById('simulationCard');
 
-    if (!antennaSelect || !antennaInfo) {
+    const statusBox = document.getElementById('simulationStatus');
+
+    if (!startButton || !cardSelect || !statusBox) {
         return;
     }
 
-    antennaSelect.addEventListener('change', function () {
 
-        const selectedOption = this.options[this.selectedIndex];
+    // Wait for a specified time
+    function wait(milliseconds) {
 
-        if (!this.value) {
+        return new Promise(resolve => {
+            setTimeout(resolve, milliseconds);
+        });
 
-            antennaInfo.style.display = 'none';
+    }
+
+
+    // Display simulation status
+    function showStatus(message, statusClass) {
+
+        statusBox.className = 'simulation-status ' + statusClass;
+
+        statusBox.textContent = message;
+
+    }
+
+
+    // Send one antenna detection to PHP
+    async function recordDetection(
+        cardId,
+        antennaId,
+        simulationId,
+        movementDirection,
+        sequence
+    ) {
+
+        const formData = new FormData();
+
+        formData.append('action', 'simulation_detection');
+
+        formData.append('rfid_card_id', cardId);
+
+        formData.append('antenna_id', antennaId);
+
+        formData.append('simulation_id', simulationId);
+
+        formData.append('movement_direction', movementDirection);
+
+        formData.append('sequence', sequence);
+
+
+        const response = await fetch(window.location.href, {
+
+            method: 'POST',
+
+            body: formData
+
+        });
+
+
+        const result = await response.json();
+
+        if (!response.ok || !result.success) {
+
+            throw new Error(
+                result.message || 'Could not save the detection.'
+            );
+
+        }
+
+        return result;
+
+    }
+
+
+    // Start simulation
+    startButton.addEventListener('click', async function () {
+
+        const selectedCardId = cardSelect.value;
+
+        if (!selectedCardId) {
+
+            showStatus(
+                'Please select an RFID card before starting the simulation.',
+                'failed'
+            );
 
             return;
         }
 
-        document.getElementById('antennaLocation').textContent =
-            selectedOption.dataset.location || 'Not specified';
 
-        document.getElementById('antennaDirection').textContent =
-            selectedOption.dataset.direction || 'Not specified';
+        startButton.disabled = true;
 
-        document.getElementById('antennaDistance').textContent =
-            selectedOption.dataset.distance || 'Not specified';
+        cardSelect.disabled = true;
 
-        antennaInfo.style.display = 'block';
+        startButton.innerHTML =
+            '<span class="spinner-border spinner-border-sm me-2"></span> Simulation Running...';
+
+
+        try {
+
+            // Randomly choose movement direction
+            const directions = [
+                'Antenna 1 -> Antenna 2',
+                'Antenna 2 -> Antenna 1'
+            ];
+
+            const movementDirection =
+                directions[Math.floor(Math.random() * directions.length)];
+
+
+            // Create a unique simulation ID
+            const simulationId =
+                'SIM-' + Date.now() + '-' +
+                Math.floor(Math.random() * 100000);
+
+
+            // Determine antenna sequence
+            let firstAntenna;
+            let secondAntenna;
+
+            if (movementDirection === 'Antenna 1 -> Antenna 2') {
+
+                firstAntenna = 'antenna_1';
+
+                secondAntenna = 'antenna_2';
+
+            } else {
+
+                firstAntenna = 'antenna_2';
+
+                secondAntenna = 'antenna_1';
+
+            }
+
+
+            // First detection
+            showStatus(
+                'Simulation started. Movement direction: ' +
+                movementDirection +
+                '. Recording the first antenna detection...',
+                'active'
+            );
+
+
+            await recordDetection(
+                selectedCardId,
+                firstAntenna,
+                simulationId,
+                movementDirection,
+                1
+            );
+
+
+            showStatus(
+                'First detection completed. ' +
+                (firstAntenna === 'antenna_1' ? 'Antenna 1' : 'Antenna 2') +
+                ' detected the RFID tag. Waiting for the second antenna...',
+                'active'
+            );
+
+
+            // Wait 2 seconds between detections
+            await wait(2000);
+
+
+            // Second detection
+            await recordDetection(
+                selectedCardId,
+                secondAntenna,
+                simulationId,
+                movementDirection,
+                2
+            );
+
+
+            showStatus(
+                'Simulation completed successfully! ' +
+                movementDirection +
+                '. Both antenna detections have been saved to Firestore. Refreshing records...',
+                'completed'
+            );
+
+
+            // Refresh to display updated records
+            await wait(1500);
+
+            window.location.reload();
+
+
+        } catch (error) {
+
+            showStatus(
+                'Simulation failed: ' + error.message,
+                'failed'
+            );
+
+            startButton.disabled = false;
+
+            cardSelect.disabled = false;
+
+            startButton.innerHTML =
+                '<i class="bi bi-play-circle me-2"></i> Start Simulation';
+
+        }
 
     });
 
 });
+
 </script>
 
 
