@@ -11,7 +11,7 @@ $currentPage = basename($_SERVER['PHP_SELF']);
         </div>
 
         <div>
-            <h4>SLT RFID</h4>
+            <h4>UHF RFID </h4>
             <p>Asset Tracking System</p>
         </div>
     </div>

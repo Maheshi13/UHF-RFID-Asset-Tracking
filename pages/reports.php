@@ -281,14 +281,14 @@ if (isset($_GET['export']) && $_GET['export'] === 'excel') {
         );
 
         $spreadsheet->getProperties()
-            ->setCreator('SLT UHF RFID Asset Tracking System')
+            ->setCreator('UHF RFID Asset Tracking System')
             ->setTitle($reportTitle)
             ->setSubject('System Report')
             ->setDescription('Generated from Firebase Firestore');
 
         // Main heading
         $sheet->mergeCells('A1:' . $lastColumn . '1');
-        $sheet->setCellValue('A1', 'SLT UHF RFID ASSET TRACKING SYSTEM');
+        $sheet->setCellValue('A1', 'UHF RFID ASSET TRACKING SYSTEM');
 
         $sheet->getStyle('A1:' . $lastColumn . '1')->applyFromArray([
             'font' => [
