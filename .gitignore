@@ -1,0 +1,20 @@
+# Firebase credentials
+*service-account*.json
+*firebase-adminsdk*.json
+firebase-credentials/
+
+# Environment files
+.env
+.env.*
+
+# IDE and system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Dependencies
+vendor/
+
+# Local database configuration
+/config/database.php

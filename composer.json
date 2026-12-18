@@ -1,0 +1,6 @@
+{
+    "require": {
+        "google/cloud-firestore": "^2.4",
+        "phpoffice/phpspreadsheet": "^5.13"
+    }
+}
